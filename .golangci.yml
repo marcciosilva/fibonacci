@@ -1,0 +1,71 @@
+# Modeled on siderolabs/talos: enable every linter, then opt out explicitly, so
+# new linters are adopted by default and every exception is a visible decision.
+version: "2"
+
+run:
+  build-tags:
+    - integration
+
+linters:
+  default: all
+  disable:
+    - depguard # no import policy to enforce in a repository this size
+    - gomodguard # deprecated in favor of gomodguard_v2
+    - err113 # sentinel errors are used where callers branch on them; elsewhere they'd be ceremony
+    - exhaustruct # zero values are meaningful in Go; filling every field is noise
+    - exhaustruct_v5 # same as exhaustruct
+    - ireturn # returning store.Store from constructors is the point of the interface
+    - mnd # timeouts and sizes are named where it matters; the rest read fine inline
+    - nlreturn # wsl_v5 already covers whitespace
+    - noinlineerr # `if err := ...; err != nil` is idiomatic
+    - paralleltest # integration tests that share a binary are not all parallel
+    - testpackage # some tests deliberately use internal (package-private) access
+    - varnamelen # short names (n, st, w, r) are idiomatic in small scopes
+    - wrapcheck # errors are wrapped where context helps; wrapping every return adds noise
+    - wsl # deprecated in favor of wsl_v5
+
+  settings:
+    lll:
+      line-length: 140
+    cyclop:
+      max-complexity: 15
+    funlen:
+      lines: 80
+      statements: 50
+    revive:
+      rules:
+        - name: exported
+    tagliatelle:
+      case:
+        rules:
+          json: snake # matches RFC 9457 extension members and the log attribute names
+
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Tests favor readability over the stricter production rules.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - funlen
+          - gosec
+          - maintidx
+          - noctx
+          - goconst
+          - bodyclose # bodies are closed by the shared request helper
+      # The contract suite's subtests take a *testing.T but are tests, not helpers.
+      - path: internal/store/storetest/
+        linters:
+          - thelper
+
+formatters:
+  enable:
+    - gci
+    - gofumpt
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/marcciosilva/fibonacci)
