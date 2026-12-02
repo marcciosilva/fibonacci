@@ -32,7 +32,21 @@ import (
 var version = "dev"
 
 func main() {
-	if err := run(os.Args[1:], os.Getenv, os.Stdout, os.Stderr); err != nil {
+	// SIGTERM is what Kubernetes (and docker stop) send; SIGINT is Ctrl-C.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	// Once a signal arrives, restore default handling, so a second Ctrl-C kills
+	// the process instead of waiting for the graceful shutdown.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+
+	err := run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr)
+
+	stop()
+
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
@@ -42,8 +56,10 @@ func main() {
 	}
 }
 
-// run is the whole program, minus process exit, so that it reads top to bottom.
-func run(args []string, getenv func(string) string, stdout, stderr io.Writer) error {
+// run is the whole program, minus signal handling and process exit, so that it
+// reads top to bottom and can be tested in-process. It serves until ctx is
+// canceled, then shuts down gracefully.
+func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
 	cfg, err := parseConfig(args, getenv, stderr)
 	if err != nil {
 		return err
@@ -56,10 +72,6 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) er
 	}
 
 	logger := newLogger(cfg, stderr)
-
-	// SIGTERM is what Kubernetes (and docker stop) send; SIGINT is Ctrl-C.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	st, closeStore := newStore(ctx, cfg, logger)
 	defer closeStore()
@@ -122,11 +134,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) er
 	case <-ctx.Done():
 	}
 
-	// Restore default signal handling, so a second Ctrl-C kills the process
-	// instead of waiting for a graceful shutdown.
-	stop()
-
-	return shutdown(srv, httpServer, cfg, logger)
+	return shutdown(ctx, srv, httpServer, cfg, logger)
 }
 
 // shutdown stops the server gracefully.
@@ -135,13 +143,15 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) er
 // receiving SIGTERM, so the pod first reports not ready and keeps serving for
 // shutdownDelay while load balancers catch up, then stops accepting connections
 // and waits up to shutdownTimeout for in-flight requests to finish.
-func shutdown(srv *server.Server, httpServer *http.Server, cfg config, logger *slog.Logger) error {
+func shutdown(ctx context.Context, srv *server.Server, httpServer *http.Server, cfg config, logger *slog.Logger) error {
 	logger.Info("shutting down", slog.Duration("delay", cfg.shutdownDelay), slog.Duration("timeout", cfg.shutdownTimeout))
 
 	srv.SetReady(false)
 	time.Sleep(cfg.shutdownDelay)
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
+	// ctx is already canceled (that is what started the shutdown), so the
+	// deadline is derived from it without its cancellation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.shutdownTimeout)
 	defer cancel()
 
 	if err := httpServer.Shutdown(ctx); err != nil {
