@@ -1,6 +1,10 @@
 # The Makefile is the single entrypoint for development, CI and releases.
 # Run `make help` for the list of targets.
 
+# bash with pipefail, so a failing command piped into another still fails the target.
+SHELL := bash
+.SHELLFLAGS := -o pipefail -c
+
 IMAGE ?= fibonacci
 TAG ?= dev
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -11,6 +15,9 @@ REDIS_CONTAINER ?= fibonacci-redis
 REDIS_PORT ?= 6379
 TEST_REDIS_CONTAINER ?= fibonacci-test-redis
 TEST_REDIS_PORT ?= 16379
+
+# Every package with code must keep at least this statement coverage.
+COVERAGE_MIN ?= 80
 
 ARTIFACTS := _out
 GO_FLAGS := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
@@ -49,10 +56,16 @@ redis-stop: ## Stop and remove the Redis container started by run-redis.
 ##@ Testing
 
 .PHONY: test
-test: ## Run unit tests with the race detector and coverage.
+test: ## Run unit tests with the race detector; fail if any package is under COVERAGE_MIN% coverage.
 	@mkdir -p $(ARTIFACTS)
-	go test -race -shuffle=on -coverprofile=$(ARTIFACTS)/coverage.out ./...
-	@go tool cover -func=$(ARTIFACTS)/coverage.out | tail -1
+	go test -race -shuffle=on -coverprofile=$(ARTIFACTS)/coverage.out ./... | tee $(ARTIFACTS)/test.out
+	@awk -v min=$(COVERAGE_MIN) ' \
+		match($$0, /coverage: [0-9.]+%/) { \
+			pct = substr($$0, RSTART + 10, RLENGTH - 11) + 0; \
+			pkg = ($$1 == "ok") ? $$2 : $$1; \
+			if (pct < min) { printf "coverage of %s is %.1f%%, below the %d%% minimum\n", pkg, pct, min; low = 1 } \
+		} \
+		END { exit low }' $(ARTIFACTS)/test.out
 
 .PHONY: test-integration
 test-integration: ## Run integration tests against the real binary and a Redis container.

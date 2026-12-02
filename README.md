@@ -103,8 +103,8 @@ For a real one, push the image to a registry and pin the image by digest. The De
 ## Development
 
 ```sh
-make test              # unit tests, race detector, coverage
-make test-integration  # builds and runs the real binary; Redis tests use a container
+make test              # unit tests, race detector; fails if any package is under 80% coverage
+make test-integration  # builds and runs the real binary; tests against a real Redis in a container
 make fuzz              # fuzzes the HTTP endpoint (FUZZTIME=30s)
 make bench             # benchmarks
 make lint              # golangci-lint, pinned version
@@ -129,7 +129,7 @@ Dependencies are deliberately few:
 - [chi](https://github.com/go-chi/chi) for routing and middleware; it is compatible with `net/http`.
 - [go-redis](https://github.com/redis/go-redis).
 - `golang.org/x/sync` for `singleflight`.
-- [testify](https://github.com/stretchr/testify) for tests.
+- [testify](https://github.com/stretchr/testify) and [miniredis](https://github.com/alicebob/miniredis) for tests.
 
 Logging is the standard library's `log/slog`.
 
@@ -244,11 +244,15 @@ The interface exists so the choice can be made per deployment, and the contract 
   - extending from a cached prefix;
   - a corrupt prefix.
 - **Store contract.** One suite, run against both backends: ordering, stale and out-of-order appends,
-  big terms, and concurrent writers.
+  big terms, and concurrent writers. Unit tests run the Redis store against
+  [miniredis](https://github.com/alicebob/miniredis), an in-process Redis with Lua support, so `make test` needs no
+  external services. The integration tests run the same suite against a real Redis.
 - **Service.** Uses fake stores that fail, hang or return corrupt data, to prove the cache can never break a response.
   It also covers concurrency and client cancellation.
 - **HTTP.** Table-driven tests of every status code and the problem format. A fuzz test checks that no value of `n`
   produces anything but a valid sequence or a 400.
+- **Program.** `run` takes a context instead of handling signals itself, so tests start the whole program in-process,
+  serve real requests, and cancel the context to check that it shuts down cleanly.
 - **Integration.** Builds the binary with the race detector, runs it on a random port and tests it over real HTTP:
   - every endpoint;
   - SIGTERM handling, including the shutdown delay;
