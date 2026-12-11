@@ -26,10 +26,18 @@ import (
 var (
 	ErrNegative = errors.New("n must be a non-negative integer")
 	ErrTooLarge = errors.New("n is too large")
+
+	// ErrBusy means the request waited Config.MaxWait for a computation slot
+	// without getting one.
+	ErrBusy = errors.New("too many requests are being computed; try again later")
 )
 
 // DefaultStoreTimeout bounds every cache operation when Config.StoreTimeout is zero.
 const DefaultStoreTimeout = 500 * time.Millisecond
+
+// DefaultMaxWait bounds how long a request waits for a computation slot when
+// Config.MaxWait is zero.
+const DefaultMaxWait = 5 * time.Second
 
 // DefaultMaxComputations bounds concurrent computations when
 // Config.MaxComputations is zero.
@@ -53,8 +61,15 @@ type Config struct {
 	// 10,000 terms takes tens of milliseconds of CPU and tens of megabytes of
 	// short-lived allocations. Without a bound, a burst of such requests during a
 	// cache outage could saturate the CPU and the heap. Requests over the bound
-	// wait for a slot until their context is done.
+	// wait for a slot until their context is done or MaxWait passes.
 	MaxComputations int
+
+	// MaxWait bounds how long a request waits for a computation slot before
+	// failing with ErrBusy. Without it, under sustained overload the queue would
+	// grow for as long as clients keep their connections open, and requests
+	// would end up computing responses that their write deadline no longer
+	// allows to be sent.
+	MaxWait time.Duration
 }
 
 // Service returns prefixes of the Fibonacci sequence, using a store.Store to
@@ -102,6 +117,10 @@ func New(st store.Store, logger *slog.Logger, cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("service: invalid max n %d", cfg.MaxN)
 	}
 
+	if cfg.MaxWait < 0 {
+		return nil, fmt.Errorf("service: invalid max wait %s", cfg.MaxWait)
+	}
+
 	if cfg.MaxComputations < 0 {
 		return nil, fmt.Errorf("service: invalid max computations %d", cfg.MaxComputations)
 	}
@@ -112,6 +131,10 @@ func New(st store.Store, logger *slog.Logger, cfg Config) (*Service, error) {
 
 	if cfg.MaxComputations == 0 {
 		cfg.MaxComputations = DefaultMaxComputations
+	}
+
+	if cfg.MaxWait == 0 {
+		cfg.MaxWait = DefaultMaxWait
 	}
 
 	if logger == nil {
@@ -135,8 +158,9 @@ func (s *Service) MaxN() int {
 // Sequence returns the first n Fibonacci numbers as base-10 strings.
 //
 // It returns an error wrapping ErrNegative or ErrTooLarge if n is out of range,
-// and one wrapping ctx.Err() if ctx is done before the computation starts; any
-// other failure is handled internally. The returned slice
+// ErrBusy if no computation slot freed up within Config.MaxWait, and one
+// wrapping ctx.Err() if ctx is done before the computation starts; any other
+// failure is handled internally. The returned slice
 // is shared and must not be modified.
 func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
 	switch {
@@ -197,9 +221,10 @@ func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
 	return terms.([]string), nil //nolint:forcetypeassert // the flight function always returns []string
 }
 
-// acquire takes a computation slot, waiting with ctx if none is free. waited
-// reports whether it had to wait. It fails if ctx is already done, so a request
-// whose client has left never computes, even when a slot is free.
+// acquire takes a computation slot, waiting with ctx and for at most MaxWait if
+// none is free. waited reports whether it had to wait. It fails if ctx is
+// already done, so a request whose client has left never computes, even when a
+// slot is free.
 func (s *Service) acquire(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -213,7 +238,18 @@ func (s *Service) acquire(ctx context.Context) (bool, error) {
 		s.onWait()
 	}
 
-	return true, s.computations.Acquire(ctx, 1)
+	waitCtx, cancel := context.WithTimeout(ctx, s.cfg.MaxWait)
+	defer cancel()
+
+	if err := s.computations.Acquire(waitCtx, 1); err != nil {
+		if ctx.Err() == nil {
+			return true, ErrBusy
+		}
+
+		return true, err
+	}
+
+	return true, nil
 }
 
 // extend computes the terms missing from cached and writes them back to the

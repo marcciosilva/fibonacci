@@ -35,6 +35,9 @@ func TestNewValidation(t *testing.T) {
 
 	_, err = service.New(memory.New(), nil, service.Config{MaxN: 10, MaxComputations: -1})
 	require.Error(t, err)
+
+	_, err = service.New(memory.New(), nil, service.Config{MaxN: 10, MaxWait: -1})
+	require.Error(t, err)
 }
 
 func TestSequenceValidation(t *testing.T) {
@@ -395,6 +398,43 @@ func TestSequenceCanceledWhileWaiting(t *testing.T) {
 	<-done
 
 	assert.Zero(t, calls.Load(), "the abandoned request must not be computed")
+}
+
+// TestSequenceBusy checks a request that gets no computation slot within MaxWait
+// fails with ErrBusy instead of waiting for as long as its client does.
+func TestSequenceBusy(t *testing.T) {
+	t.Parallel()
+
+	svc, err := service.New(failingStore{}, nil, service.Config{MaxN: testMaxN, MaxComputations: 1, MaxWait: 20 * time.Millisecond})
+	require.NoError(t, err)
+
+	started, release := make(chan struct{}), make(chan struct{})
+
+	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
+		if n == 10 {
+			close(started)
+			<-release
+		}
+
+		return fibonacci.Extend(prefix, n)
+	})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_, err := svc.Sequence(t.Context(), 10)
+		assert.NoError(t, err)
+	}()
+
+	<-started
+
+	_, err = svc.Sequence(t.Context(), 20)
+	require.ErrorIs(t, err, service.ErrBusy)
+
+	close(release)
+	<-done
 }
 
 // TestSequenceClientGone checks a request whose client has left doesn't compute,

@@ -34,12 +34,17 @@ const maxMaxN = 100_000
 // environment, which takes precedence over defaults.
 const envPrefix = "FIB_"
 
+// writeTimeout is the HTTP server's write timeout. It leaves room for the
+// largest responses (around 10MB at the default max n) on slow links.
+const writeTimeout = 60 * time.Second
+
 // config is the process configuration.
 type config struct {
 	addr            string
 	maxN            int
 	prewarm         int
 	maxComputations int
+	maxWait         time.Duration
 	store           string
 	redisAddr       string
 	redisKey        string
@@ -64,6 +69,8 @@ func parseConfig(args []string, getenv func(string) string, output io.Writer) (c
 	fs.IntVar(&cfg.maxN, "max-n", 10_000, "largest n accepted; bounds CPU, memory and response size per request")
 	fs.IntVar(&cfg.maxComputations, "max-computations", service.DefaultMaxComputations,
 		"how many sequences may be computed at once; bounds CPU and memory when the cache can't help")
+	fs.DurationVar(&cfg.maxWait, "max-wait", service.DefaultMaxWait,
+		"how long a request waits for a computation slot before getting a 503")
 	fs.IntVar(&cfg.prewarm, "prewarm", 0, "compute and cache this many terms at startup, before reporting ready")
 	fs.StringVar(&cfg.store, "store", storeMemory, "cache backend: memory or redis")
 	fs.StringVar(&cfg.redisAddr, "redis-addr", "localhost:6379", "Redis address, with -store=redis")
@@ -113,6 +120,12 @@ func (cfg config) validate() error {
 
 	if cfg.maxComputations < 1 {
 		errs = append(errs, errors.New("-max-computations must be at least 1"))
+	}
+
+	// A request that waits for a slot still has to compute and send its response
+	// before the write timeout, so it may wait for half of it at most.
+	if cfg.maxWait <= 0 || cfg.maxWait > writeTimeout/2 {
+		errs = append(errs, fmt.Errorf("-max-wait must be positive and at most %s", writeTimeout/2))
 	}
 
 	if cfg.prewarm < 0 || cfg.prewarm > cfg.maxN {
