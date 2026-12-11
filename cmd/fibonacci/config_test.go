@@ -63,6 +63,8 @@ func TestParseConfigErrors(t *testing.T) {
 		"huge max n":        {args: []string{"-max-n", "100001"}},
 		"prewarm over max":  {args: []string{"-max-n", "10", "-prewarm", "11"}},
 		"no computations":   {args: []string{"-max-computations", "0"}},
+		"no wait":           {args: []string{"-max-wait", "0s"}},
+		"long wait":         {args: []string{"-max-wait", "31s"}},
 		"unknown store":     {args: []string{"-store", "memcached"}},
 		"unknown log level": {args: []string{"-log-level", "loud"}},
 		"unknown format":    {args: []string{"-log-format", "xml"}},

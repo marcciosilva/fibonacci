@@ -31,6 +31,7 @@ Returns a JSON array with the first `n` Fibonacci numbers, starting at 0.
 | `n=abc`, `n=1.5`, `n=`       | 400    | problem: `n must be a non-negative integer` |
 | `n` missing or repeated      | 400    | problem describing the issue                |
 | `n` above the limit (10,000) | 400    | problem: `n is too large: the maximum is …` |
+| no slot free in `-max-wait`  | 503    | problem, with `Retry-After: 1`              |
 | client gone while waiting    | 503    | problem (the client is not reading it)      |
 | unknown path                 | 404    | problem                                     |
 | method other than GET, HEAD  | 405    | problem, with an `Allow` header             |
@@ -82,7 +83,8 @@ Flags win over the environment, and the environment wins over the defaults.
 | `-redis-key`        | `fibonacci:sequence` | Redis key for the sequence                                                  |
 | `-store-timeout`    | `500ms`              | Timeout for each cache operation                                            |
 | `-prewarm`          | `0`                  | Terms to compute before reporting ready                                     |
-| `-max-computations` | `2`                  | Requests computing at once; others wait, and give up if the client leaves   |
+| `-max-computations` | `2`                  | Requests computing at once; others wait for a slot (see `-max-wait`)        |
+| `-max-wait`         | `5s`                 | How long a request waits for a slot before a 503 (at most 30s)              |
 | `-shutdown-delay`   | `0`                  | Time to keep serving while not ready after SIGTERM (set it in Kubernetes)  |
 | `-shutdown-timeout` | `15s`                | Maximum time to wait for in-flight requests                                 |
 | `-log-level`        | `info`               | `debug`, `info`, `warn`, `error`                                            |
@@ -207,9 +209,10 @@ type Store interface {
 - **Computations are bounded.** `singleflight` only merges requests for the same `n`. When the cache can't help
   (a cold start, or Redis down), requests for different `n` each compute from scratch, and 10,000 terms cost
   tens of milliseconds of CPU and tens of megabytes of short-lived allocations. At most `-max-computations` requests
-  compute at once; the rest wait for a slot, and give up (503) if the client goes away first. This bounds the CPU
-  and the garbage that computing creates. It does not bound how many large responses are being written at once,
-  which is what rate limiting (below) is for. The Deployment also sets `GOMEMLIMIT` a little under the memory limit,
+  compute at once; the rest wait for a slot, and get a 503 with `Retry-After` if none frees up within `-max-wait`
+  or if the client goes away first. This bounds the CPU and the garbage that computing creates, and keeps the queue
+  from growing for as long as clients keep their connections open. It does not bound how many large responses are
+  being written at once, which is what rate limiting (below) is for. The Deployment also sets `GOMEMLIMIT` a little under the memory limit,
   so the garbage collector works harder before the container is OOM-killed.
 - **The cache is an optimization, never a dependency.** If the cache errors, times out (`-store-timeout`),
   or returns invalid data, the service logs it and computes from scratch. While reads fail, requests don't write

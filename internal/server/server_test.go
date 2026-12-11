@@ -197,6 +197,20 @@ func TestCanceledWhileWaiting(t *testing.T) {
 	requireProblem(t, rec, http.StatusServiceUnavailable)
 }
 
+func TestBusy(t *testing.T) {
+	t.Parallel()
+
+	seq := sequencerFunc(func(context.Context, int) ([]string, error) {
+		return nil, fmt.Errorf("waiting: %w", service.ErrBusy)
+	})
+
+	rec := do(t, server.New(seq, nil), http.MethodGet, "/v1/fibonacci?n=5")
+
+	problem := requireProblem(t, rec, http.StatusServiceUnavailable)
+	assert.Equal(t, service.ErrBusy.Error(), problem.Detail)
+	assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+}
+
 func TestInternalErrors(t *testing.T) {
 	t.Parallel()
 

@@ -23,7 +23,8 @@ import (
 // Sequencer returns the first n Fibonacci numbers as base-10 strings.
 //
 // It is implemented by *service.Service. Validation errors are expected to wrap
-// service.ErrNegative or service.ErrTooLarge (answered with a 400), and errors
+// service.ErrNegative or service.ErrTooLarge (answered with a 400), overload
+// errors to wrap service.ErrBusy (answered with a 503 and Retry-After), and errors
 // wrapping context.Canceled or context.DeadlineExceeded mean the client is gone
 // (answered with a 503). Any other error is a 500.
 type Sequencer interface {
@@ -95,6 +96,14 @@ func (s *Server) handleFibonacci(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, service.ErrNegative), errors.Is(err, service.ErrTooLarge):
 		writeProblem(w, r, http.StatusBadRequest, err.Error())
+
+		return
+	case errors.Is(err, service.ErrBusy):
+		// Logged at debug like a departed client: under overload this happens for
+		// many requests, and a log line each would only add to the load.
+		s.logger.DebugContext(r.Context(), "no computation slot freed up in time", slog.Int("n", n))
+		w.Header().Set("Retry-After", "1")
+		writeProblem(w, r, http.StatusServiceUnavailable, service.ErrBusy.Error())
 
 		return
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

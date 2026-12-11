@@ -80,6 +80,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		MaxN:            cfg.maxN,
 		StoreTimeout:    cfg.storeTimeout,
 		MaxComputations: cfg.maxComputations,
+		MaxWait:         cfg.maxWait,
 	})
 	if err != nil {
 		return err
@@ -94,7 +95,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		// responses (around 10MB at the default max n) on slow links.
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
