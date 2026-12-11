@@ -60,6 +60,7 @@ func TestParseConfigErrors(t *testing.T) {
 		"unknown flag":      {args: []string{"-nope"}},
 		"extra args":        {args: []string{"serve"}},
 		"negative max n":    {args: []string{"-max-n", "-1"}},
+		"huge max n":        {args: []string{"-max-n", "100001"}},
 		"prewarm over max":  {args: []string{"-max-n", "10", "-prewarm", "11"}},
 		"no computations":   {args: []string{"-max-computations", "0"}},
 		"unknown store":     {args: []string{"-store", "memcached"}},

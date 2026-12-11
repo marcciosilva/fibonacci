@@ -76,7 +76,7 @@ Flags win over the environment, and the environment wins over the defaults.
 | Flag                | Default              | Purpose                                                                     |
 | ------------------- | -------------------- | --------------------------------------------------------------------------- |
 | `-addr`             | `:8080`              | Listen address                                                              |
-| `-max-n`            | `10000`              | Largest `n` accepted                                                        |
+| `-max-n`            | `10000`              | Largest `n` accepted (at most 100,000)                                      |
 | `-store`            | `memory`             | Cache backend: `memory` or `redis`                                          |
 | `-redis-addr`       | `localhost:6379`     | Redis address                                                               |
 | `-redis-key`        | `fibonacci:sequence` | Redis key for the sequence                                                  |
