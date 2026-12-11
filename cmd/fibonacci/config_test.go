@@ -61,6 +61,7 @@ func TestParseConfigErrors(t *testing.T) {
 		"extra args":        {args: []string{"serve"}},
 		"negative max n":    {args: []string{"-max-n", "-1"}},
 		"prewarm over max":  {args: []string{"-max-n", "10", "-prewarm", "11"}},
+		"no computations":   {args: []string{"-max-computations", "0"}},
 		"unknown store":     {args: []string{"-store", "memcached"}},
 		"unknown log level": {args: []string{"-log-level", "loud"}},
 		"unknown format":    {args: []string{"-log-format", "xml"}},

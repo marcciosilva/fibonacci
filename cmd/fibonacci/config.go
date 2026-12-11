@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/marcciosilva/fibonacci/internal/service"
 	"github.com/marcciosilva/fibonacci/internal/store/redis"
 )
 
@@ -33,6 +34,7 @@ type config struct {
 	addr            string
 	maxN            int
 	prewarm         int
+	maxComputations int
 	store           string
 	redisAddr       string
 	redisKey        string
@@ -55,6 +57,8 @@ func parseConfig(args []string, getenv func(string) string, output io.Writer) (c
 
 	fs.StringVar(&cfg.addr, "addr", ":8080", "address to listen on")
 	fs.IntVar(&cfg.maxN, "max-n", 10_000, "largest n accepted; bounds CPU, memory and response size per request")
+	fs.IntVar(&cfg.maxComputations, "max-computations", service.DefaultMaxComputations,
+		"how many sequences may be computed at once; bounds CPU and memory when the cache can't help")
 	fs.IntVar(&cfg.prewarm, "prewarm", 0, "compute and cache this many terms at startup, before reporting ready")
 	fs.StringVar(&cfg.store, "store", storeMemory, "cache backend: memory or redis")
 	fs.StringVar(&cfg.redisAddr, "redis-addr", "localhost:6379", "Redis address, with -store=redis")
@@ -100,6 +104,10 @@ func (cfg config) validate() error {
 
 	if cfg.maxN < 0 {
 		errs = append(errs, errors.New("-max-n must not be negative"))
+	}
+
+	if cfg.maxComputations < 1 {
+		errs = append(errs, errors.New("-max-computations must be at least 1"))
 	}
 
 	if cfg.prewarm < 0 || cfg.prewarm > cfg.maxN {

@@ -81,6 +81,7 @@ Flags win over the environment, and the environment wins over the defaults.
 | `-redis-key`        | `fibonacci:sequence` | Redis key for the sequence                                                  |
 | `-store-timeout`    | `500ms`              | Timeout for each cache operation                                            |
 | `-prewarm`          | `0`                  | Terms to compute before reporting ready                                     |
+| `-max-computations` | `2`                  | Sequences computed at once; other requests that need one wait               |
 | `-shutdown-delay`   | `0`                  | Time to keep serving while not ready after SIGTERM (set it in Kubernetes)  |
 | `-shutdown-timeout` | `15s`                | Maximum time to wait for in-flight requests                                 |
 | `-log-level`        | `info`               | `debug`, `info`, `warn`, `error`                                            |
@@ -200,6 +201,12 @@ type Store interface {
 - **Identical concurrent requests are computed once.** `singleflight` makes them share one computation.
   That computation is detached from the request context with `context.WithoutCancel`, so one impatient client
   can't cancel the work for everyone else waiting on it.
+- **Computations are bounded.** `singleflight` only merges requests for the same `n`. When the cache can't help
+  (a cold start, or Redis down), requests for different `n` each compute from scratch, and 10,000 terms cost
+  tens of milliseconds of CPU and tens of megabytes of short-lived allocations. At most `-max-computations` run
+  at once, and the rest wait for a slot, so a burst of requests during a cache outage queues up instead of
+  exhausting the container's memory. The Deployment also sets `GOMEMLIMIT` from the memory limit, so the
+  garbage collector works harder before the container is OOM-killed.
 - **The cache is an optimization, never a dependency.** If the cache errors, times out (`-store-timeout`),
   or returns invalid data, the service logs it and computes from scratch.
   The client still gets a correct 200, so a Redis outage degrades latency, not availability.
