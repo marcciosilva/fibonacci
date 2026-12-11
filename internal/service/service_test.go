@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,9 @@ func TestNewValidation(t *testing.T) {
 	require.Error(t, err)
 
 	_, err = service.New(memory.New(), nil, service.Config{MaxN: -1})
+	require.Error(t, err)
+
+	_, err = service.New(memory.New(), nil, service.Config{MaxN: 10, MaxComputations: -1})
 	require.Error(t, err)
 }
 
@@ -205,6 +209,52 @@ func TestSequenceConcurrent(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// TestSequenceBoundsComputations checks that requests for different n on a cache
+// that can't help (here, one that always fails) never compute more sequences at
+// once than allowed, and that requests over the bound wait instead of failing.
+func TestSequenceBoundsComputations(t *testing.T) {
+	t.Parallel()
+
+	const limit = 2
+
+	svc, err := service.New(failingStore{}, nil, service.Config{MaxN: testMaxN, MaxComputations: limit})
+	require.NoError(t, err)
+
+	var running, peak atomic.Int32
+
+	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
+		now := running.Add(1)
+		defer running.Add(-1)
+
+		for {
+			old := peak.Load()
+			if now <= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+
+		// Long enough for the other requests to pile up behind this one.
+		time.Sleep(20 * time.Millisecond)
+
+		return fibonacci.Extend(prefix, n)
+	})
+
+	var wg sync.WaitGroup
+
+	for n := range 8 {
+		wg.Go(func() {
+			got, err := svc.Sequence(t.Context(), 100+n) // a distinct n each, so singleflight can't merge them
+			if assert.NoError(t, err) {
+				assert.Len(t, got, 100+n)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	assert.Equal(t, int32(limit), peak.Load())
 }
 
 func newService(t *testing.T, st store.Store) *service.Service {

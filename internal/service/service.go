@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/marcciosilva/fibonacci/internal/fibonacci"
@@ -29,6 +30,10 @@ var (
 // DefaultStoreTimeout bounds every cache operation when Config.StoreTimeout is zero.
 const DefaultStoreTimeout = 500 * time.Millisecond
 
+// DefaultMaxComputations bounds concurrent computations when
+// Config.MaxComputations is zero.
+const DefaultMaxComputations = 2
+
 // Config configures a Service.
 type Config struct {
 	// MaxN is the largest n accepted by Sequence. It bounds the CPU, memory and
@@ -38,6 +43,16 @@ type Config struct {
 	// StoreTimeout bounds each cache operation. A slow cache must not make the
 	// service slower than not having a cache at all.
 	StoreTimeout time.Duration
+
+	// MaxComputations bounds how many sequences are computed at the same time.
+	//
+	// singleflight only merges requests for the same n. On a cold or unavailable
+	// cache, requests for different n each compute from scratch, and computing
+	// 10,000 terms takes tens of milliseconds of CPU and tens of megabytes of
+	// short-lived allocations. Without a bound, a burst of such requests during a
+	// cache outage could exhaust the container's memory. Requests over the bound
+	// wait for a slot instead.
+	MaxComputations int
 }
 
 // Service returns prefixes of the Fibonacci sequence, using a store.Store to
@@ -50,6 +65,12 @@ type Service struct {
 	store  store.Store
 	logger *slog.Logger
 	cfg    Config
+
+	// computations bounds concurrent calls to compute; see Config.MaxComputations.
+	computations *semaphore.Weighted
+
+	// compute is fibonacci.Extend; tests replace it to observe concurrency.
+	compute func(prefix []string, n int) ([]string, error)
 
 	// flight collapses concurrent cache misses for the same n into a single
 	// computation, so a burst of identical requests on a cold cache (e.g. right
@@ -67,15 +88,29 @@ func New(st store.Store, logger *slog.Logger, cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("service: invalid max n %d", cfg.MaxN)
 	}
 
+	if cfg.MaxComputations < 0 {
+		return nil, fmt.Errorf("service: invalid max computations %d", cfg.MaxComputations)
+	}
+
 	if cfg.StoreTimeout <= 0 {
 		cfg.StoreTimeout = DefaultStoreTimeout
+	}
+
+	if cfg.MaxComputations == 0 {
+		cfg.MaxComputations = DefaultMaxComputations
 	}
 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	return &Service{store: st, logger: logger, cfg: cfg}, nil
+	return &Service{
+		store:        st,
+		logger:       logger,
+		cfg:          cfg,
+		computations: semaphore.NewWeighted(int64(cfg.MaxComputations)),
+		compute:      fibonacci.Extend,
+	}, nil
 }
 
 // MaxN returns the largest n accepted by Sequence.
@@ -129,15 +164,18 @@ func (s *Service) readCache(ctx context.Context, n int) []string {
 }
 
 // extend computes the terms missing from cached and writes them back to the cache.
+//
+// ctx must not be cancelable: every request waiting on this flight shares the
+// result, so the work can't be abandoned halfway.
 func (s *Service) extend(ctx context.Context, cached []string, n int) []string {
-	terms, err := fibonacci.Extend(cached, n)
+	terms, err := s.boundedCompute(ctx, cached, n)
 	if err != nil {
 		// The cache holds data we can't parse. Serve a correct answer and leave the
 		// cache alone: appending to a corrupted sequence would only make it longer.
 		// This needs an operator, hence the error level.
 		s.logger.ErrorContext(ctx, "cache holds an invalid sequence, bypassing it", slog.Any("error", err))
 
-		terms, _ = fibonacci.Extend(nil, n)
+		terms, _ = s.boundedCompute(ctx, nil, n)
 
 		return terms
 	}
@@ -150,4 +188,16 @@ func (s *Service) extend(ctx context.Context, cached []string, n int) []string {
 	}
 
 	return terms
+}
+
+// boundedCompute runs compute while holding a computation slot. The slot is
+// released before the cache write, so a slow cache can't hold up computations.
+func (s *Service) boundedCompute(ctx context.Context, prefix []string, n int) ([]string, error) {
+	// Acquire only fails when ctx is done, and ctx is never canceled here.
+	if err := s.computations.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("service: waiting to compute: %w", err)
+	}
+	defer s.computations.Release(1)
+
+	return s.compute(prefix, n)
 }

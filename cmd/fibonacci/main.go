@@ -76,7 +76,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	st, closeStore := newStore(ctx, cfg, logger)
 	defer closeStore()
 
-	svc, err := service.New(st, logger, service.Config{MaxN: cfg.maxN, StoreTimeout: cfg.storeTimeout})
+	svc, err := service.New(st, logger, service.Config{
+		MaxN:            cfg.maxN,
+		StoreTimeout:    cfg.storeTimeout,
+		MaxComputations: cfg.maxComputations,
+	})
 	if err != nil {
 		return err
 	}
