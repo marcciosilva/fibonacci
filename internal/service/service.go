@@ -44,14 +44,15 @@ type Config struct {
 	// service slower than not having a cache at all.
 	StoreTimeout time.Duration
 
-	// MaxComputations bounds how many sequences are computed at the same time.
+	// MaxComputations bounds how many requests compute a sequence at the same
+	// time.
 	//
 	// singleflight only merges requests for the same n. On a cold or unavailable
 	// cache, requests for different n each compute from scratch, and computing
 	// 10,000 terms takes tens of milliseconds of CPU and tens of megabytes of
 	// short-lived allocations. Without a bound, a burst of such requests during a
-	// cache outage could exhaust the container's memory. Requests over the bound
-	// wait for a slot instead.
+	// cache outage could saturate the CPU and the heap. Requests over the bound
+	// wait for a slot until their context is done.
 	MaxComputations int
 }
 
@@ -66,7 +67,7 @@ type Service struct {
 	logger *slog.Logger
 	cfg    Config
 
-	// computations bounds concurrent calls to compute; see Config.MaxComputations.
+	// computations bounds concurrent computations; see Config.MaxComputations.
 	computations *semaphore.Weighted
 
 	// compute is fibonacci.Extend; tests replace it to observe concurrency.
@@ -120,7 +121,8 @@ func (s *Service) MaxN() int {
 
 // Sequence returns the first n Fibonacci numbers as base-10 strings.
 //
-// It returns an error wrapping ErrNegative or ErrTooLarge if n is out of range;
+// It returns an error wrapping ErrNegative or ErrTooLarge if n is out of range,
+// and ctx.Err() if ctx is done while the request waits for a computation slot;
 // any other failure is handled internally. The returned slice is shared and must
 // not be modified.
 func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
@@ -136,10 +138,19 @@ func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
 		return cached, nil
 	}
 
-	// The computation is CPU-bound and doesn't take a context. The cache write
-	// that follows it is detached from the caller's cancellation: it is shared by
-	// every request waiting on this flight, and a client hanging up should not
-	// throw away work that the next request would have to redo.
+	// Wait for a computation slot with the caller's context, so a client that
+	// hangs up or times out leaves the queue instead of computing for nobody.
+	// The slot is held until the flight returns, including the cache write,
+	// which StoreTimeout bounds.
+	if err := s.computations.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("service: waiting for a computation slot: %w", err)
+	}
+	defer s.computations.Release(1)
+
+	// Once started, the computation and the cache write are detached from the
+	// caller's cancellation: they are shared by every request waiting on this
+	// flight, and a client hanging up should not throw away work that the next
+	// request would have to redo.
 	result, _, _ := s.flight.Do(strconv.Itoa(n), func() (any, error) {
 		return s.extend(context.WithoutCancel(ctx), cached, n), nil
 	})
@@ -168,14 +179,15 @@ func (s *Service) readCache(ctx context.Context, n int) []string {
 // ctx must not be cancelable: every request waiting on this flight shares the
 // result, so the work can't be abandoned halfway.
 func (s *Service) extend(ctx context.Context, cached []string, n int) []string {
-	terms, err := s.boundedCompute(ctx, cached, n)
+	terms, err := s.compute(cached, n)
 	if err != nil {
 		// The cache holds data we can't parse. Serve a correct answer and leave the
 		// cache alone: appending to a corrupted sequence would only make it longer.
 		// This needs an operator, hence the error level.
 		s.logger.ErrorContext(ctx, "cache holds an invalid sequence, bypassing it", slog.Any("error", err))
 
-		terms, _ = s.boundedCompute(ctx, nil, n)
+		// Extend can only fail on a bad prefix, and there is none here.
+		terms, _ = s.compute(nil, n)
 
 		return terms
 	}
@@ -188,16 +200,4 @@ func (s *Service) extend(ctx context.Context, cached []string, n int) []string {
 	}
 
 	return terms
-}
-
-// boundedCompute runs compute while holding a computation slot. The slot is
-// released before the cache write, so a slow cache can't hold up computations.
-func (s *Service) boundedCompute(ctx context.Context, prefix []string, n int) ([]string, error) {
-	// Acquire only fails when ctx is done, and ctx is never canceled here.
-	if err := s.computations.Acquire(ctx, 1); err != nil {
-		return nil, fmt.Errorf("service: waiting to compute: %w", err)
-	}
-	defer s.computations.Release(1)
-
-	return s.compute(prefix, n)
 }
