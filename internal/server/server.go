@@ -95,6 +95,13 @@ func (s *Server) handleFibonacci(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusBadRequest, err.Error())
 
 		return
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// The client went away while waiting for a computation slot. It won't read
+		// this response, but the access log will show why the request ended.
+		s.logger.DebugContext(r.Context(), "request ended while waiting to compute", slog.Int("n", n), slog.Any("error", err))
+		writeProblem(w, r, http.StatusServiceUnavailable, "")
+
+		return
 	case err != nil:
 		s.logger.ErrorContext(r.Context(), "computing sequence", slog.Int("n", n), slog.Any("error", err))
 		writeProblem(w, r, http.StatusInternalServerError, "")
@@ -108,6 +115,9 @@ func (s *Server) handleFibonacci(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.WriteHeader(http.StatusOK)
 
+	// HEAD gets the same status and headers as GET, so it costs the same: on a
+	// cold cache it computes the sequence too. Nothing here depends on HEAD being
+	// cheap, and keeping one code path keeps the two methods from drifting apart.
 	if r.Method == http.MethodHead {
 		return
 	}

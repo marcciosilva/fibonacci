@@ -9,7 +9,6 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,8 +159,8 @@ func TestSequenceSlowStore(t *testing.T) {
 	assert.Less(t, time.Since(start), 10*timeout)
 }
 
-// TestSequenceCanceledClient checks a client hanging up doesn't prevent the
-// computed terms from being cached for the next request.
+// TestSequenceCanceledClient checks a client hanging up mid-computation doesn't
+// prevent the computed terms from being cached for the next request.
 func TestSequenceCanceledClient(t *testing.T) {
 	t.Parallel()
 
@@ -169,10 +168,16 @@ func TestSequenceCanceledClient(t *testing.T) {
 	svc := newService(t, st)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
 
-	_, err := svc.Sequence(ctx, 10)
+	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
+		cancel()
+
+		return fibonacci.Extend(prefix, n)
+	})
+
+	got, err := svc.Sequence(ctx, 10)
 	require.NoError(t, err)
+	assert.Len(t, got, 10)
 
 	cached, err := st.Range(t.Context(), 10)
 	require.NoError(t, err)
@@ -222,21 +227,33 @@ func TestSequenceBoundsComputations(t *testing.T) {
 	svc, err := service.New(failingStore{}, nil, service.Config{MaxN: testMaxN, MaxComputations: limit})
 	require.NoError(t, err)
 
-	var running, peak atomic.Int32
+	var (
+		mu            sync.Mutex
+		running, peak int
+		over          = make(chan struct{})
+		overOnce      sync.Once
+	)
 
 	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
-		now := running.Add(1)
-		defer running.Add(-1)
+		mu.Lock()
+		running++
+		peak = max(peak, running)
 
-		for {
-			old := peak.Load()
-			if now <= old || peak.CompareAndSwap(old, now) {
-				break
-			}
+		if running > limit {
+			overOnce.Do(func() { close(over) })
+		}
+		mu.Unlock()
+
+		// Hold the slot for a while, so that without the bound every request
+		// would pile into compute at once and push running over the limit.
+		select {
+		case <-over:
+		case <-time.After(50 * time.Millisecond):
 		}
 
-		// Long enough for the other requests to pile up behind this one.
-		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
 
 		return fibonacci.Extend(prefix, n)
 	})
@@ -254,7 +271,47 @@ func TestSequenceBoundsComputations(t *testing.T) {
 
 	wg.Wait()
 
-	assert.Equal(t, int32(limit), peak.Load())
+	assert.Equal(t, limit, peak)
+}
+
+// TestSequenceCanceledWhileWaiting checks a request waiting for a computation
+// slot gives up when its context is done, instead of computing for nobody.
+func TestSequenceCanceledWhileWaiting(t *testing.T) {
+	t.Parallel()
+
+	svc, err := service.New(failingStore{}, nil, service.Config{MaxN: testMaxN, MaxComputations: 1})
+	require.NoError(t, err)
+
+	started, release := make(chan struct{}), make(chan struct{})
+
+	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
+		if n == 10 {
+			close(started)
+			<-release
+		}
+
+		return fibonacci.Extend(prefix, n)
+	})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_, err := svc.Sequence(t.Context(), 10)
+		assert.NoError(t, err)
+	}()
+
+	<-started
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err = svc.Sequence(ctx, 20)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	close(release)
+	<-done
 }
 
 func newService(t *testing.T, st store.Store) *service.Service {

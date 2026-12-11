@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -182,6 +183,18 @@ func TestRequestID(t *testing.T) {
 	// ...and one is generated otherwise.
 	rec = do(t, srv, http.MethodGet, "/v1/fibonacci?n=1")
 	assert.NotEmpty(t, rec.Header().Get("X-Request-ID"))
+}
+
+func TestCanceledWhileWaiting(t *testing.T) {
+	t.Parallel()
+
+	seq := sequencerFunc(func(context.Context, int) ([]string, error) {
+		return nil, fmt.Errorf("waiting: %w", context.Canceled)
+	})
+
+	rec := do(t, server.New(seq, nil), http.MethodGet, "/v1/fibonacci?n=5")
+
+	requireProblem(t, rec, http.StatusServiceUnavailable)
 }
 
 func TestInternalErrors(t *testing.T) {
