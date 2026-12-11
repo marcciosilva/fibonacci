@@ -47,10 +47,10 @@ spec:
               value: "10000"
             # Let the Go garbage collector work harder as memory approaches the
             # container limit, instead of being OOM-killed with garbage on the heap.
+            # It is a soft limit on the Go heap only, so it is set about 10% below
+            # the memory limit; keep the two in step.
             - name: GOMEMLIMIT
-              valueFrom:
-                resourceFieldRef:
-                  resource: limits.memory
+              value: 230MiB
             # To share the cache between replicas, run Redis and set:
             # - name: FIB_STORE
             #   value: redis
