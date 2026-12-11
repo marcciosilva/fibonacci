@@ -32,7 +32,7 @@ Returns a JSON array with the first `n` Fibonacci numbers, starting at 0.
 | `n` missing or repeated      | 400    | problem describing the issue                |
 | `n` above the limit (10,000) | 400    | problem: `n is too large: the maximum is …` |
 | unknown path                 | 404    | problem                                     |
-| method other than GET        | 405    | problem, with an `Allow` header             |
+| method other than GET, HEAD  | 405    | problem, with an `Allow` header             |
 | unexpected failure (a bug)   | 500    | problem, without internal details           |
 
 Successful responses are `application/json` with `Cache-Control: public, max-age=31536000, immutable`:
