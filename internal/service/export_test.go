@@ -9,3 +9,9 @@ package service
 func (s *Service) SetCompute(compute func(prefix []string, n int) ([]string, error)) {
 	s.compute = compute
 }
+
+// SetOnWait sets a function called when a request starts waiting for a
+// computation slot.
+func (s *Service) SetOnWait(f func()) {
+	s.onWait = f
+}

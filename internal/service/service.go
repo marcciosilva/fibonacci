@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/semaphore"
@@ -70,6 +71,15 @@ type Service struct {
 	// computations bounds concurrent computations; see Config.MaxComputations.
 	computations *semaphore.Weighted
 
+	// cacheFailing is set when the last cache read failed and cleared when one
+	// succeeds. While it is set, requests don't write to the cache: with the cache
+	// down, each write would hold a computation slot until StoreTimeout.
+	cacheFailing atomic.Bool
+
+	// onWait, if set, is called when a request starts waiting for a computation
+	// slot. Tests use it to know when requests are queued.
+	onWait func()
+
 	// compute is fibonacci.Extend; tests replace it to observe concurrency.
 	compute func(prefix []string, n int) ([]string, error)
 
@@ -122,9 +132,9 @@ func (s *Service) MaxN() int {
 // Sequence returns the first n Fibonacci numbers as base-10 strings.
 //
 // It returns an error wrapping ErrNegative or ErrTooLarge if n is out of range,
-// and ctx.Err() if ctx is done while the request waits for a computation slot;
-// any other failure is handled internally. The returned slice is shared and must
-// not be modified.
+// and one wrapping ctx.Err() if ctx is done before the computation starts; any
+// other failure is handled internally. The returned slice
+// is shared and must not be modified.
 func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
 	switch {
 	case n < 0:
@@ -133,48 +143,75 @@ func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
 		return nil, fmt.Errorf("%w: the maximum is %d", ErrTooLarge, s.cfg.MaxN)
 	}
 
-	cached := s.readCache(ctx, n)
+	cached, err := s.readCache(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+
 	if len(cached) == n {
 		return cached, nil
 	}
 
 	// Wait for a computation slot with the caller's context, so a client that
 	// hangs up or times out leaves the queue instead of computing for nobody.
-	// The slot is held until the flight returns, including the cache write,
-	// which StoreTimeout bounds.
-	if err := s.computations.Acquire(ctx, 1); err != nil {
+	waited, err := s.acquire(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("service: waiting for a computation slot: %w", err)
 	}
 	defer s.computations.Release(1)
 
-	// Once started, the computation and the cache write are detached from the
-	// caller's cancellation: they are shared by every request waiting on this
-	// flight, and a client hanging up should not throw away work that the next
-	// request would have to redo.
-	result, _, _ := s.flight.Do(strconv.Itoa(n), func() (any, error) {
+	if waited && !s.cacheFailing.Load() {
+		// While this request waited, an identical one may have cached the answer.
+		fresh, err := s.readCache(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(fresh) == n {
+			return fresh, nil
+		}
+
+		if len(fresh) > len(cached) {
+			cached = fresh
+		}
+	}
+
+	// Once started, the computation and the cache write are shared by every
+	// request for n that has a slot, and they are not cancelable: a client hanging
+	// up must not throw away work that the others are waiting for, or that the
+	// next request would have to redo.
+	terms, _, _ := s.flight.Do(strconv.Itoa(n), func() (any, error) {
 		return s.extend(context.WithoutCancel(ctx), cached, n), nil
 	})
 
-	return result.([]string), nil //nolint:forcetypeassert // the flight function always returns []string
+	return terms.([]string), nil //nolint:forcetypeassert // the flight function always returns []string
 }
 
-// readCache returns the cached prefix of the first n terms, or nil if the cache
-// is unavailable.
-func (s *Service) readCache(ctx context.Context, n int) []string {
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.StoreTimeout)
-	defer cancel()
-
-	cached, err := s.store.Range(ctx, n)
-	if err != nil {
-		s.logger.WarnContext(ctx, "cache read failed, computing from scratch", slog.Int("n", n), slog.Any("error", err))
-
-		return nil
+// acquire takes a computation slot, waiting with ctx if none is free. waited
+// reports whether it had to wait. It fails if ctx is already done, so a request
+// whose client has left never computes, even when a slot is free.
+func (s *Service) acquire(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
-	return cached
+	if s.computations.TryAcquire(1) {
+		return false, nil
+	}
+
+	if s.onWait != nil {
+		s.onWait()
+	}
+
+	return true, s.computations.Acquire(ctx, 1)
 }
 
-// extend computes the terms missing from cached and writes them back to the cache.
+// extend computes the terms missing from cached and writes them back to the
+// cache.
+//
+// The write is skipped while the cache is failing (see Service.cacheFailing): a
+// cache that is down would only make the request wait for StoreTimeout again,
+// while holding its slot.
 //
 // ctx must not be cancelable: every request waiting on this flight shares the
 // result, so the work can't be abandoned halfway.
@@ -192,6 +229,10 @@ func (s *Service) extend(ctx context.Context, cached []string, n int) []string {
 		return terms
 	}
 
+	if s.cacheFailing.Load() {
+		return terms
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.StoreTimeout)
 	defer cancel()
 
@@ -200,4 +241,31 @@ func (s *Service) extend(ctx context.Context, cached []string, n int) []string {
 	}
 
 	return terms
+}
+
+// readCache returns the cached prefix of the first n terms, or nil if the cache
+// is unavailable. It records whether the cache works in s.cacheFailing.
+//
+// It only returns an error, wrapping ctx.Err(), if the read failed because the
+// caller's ctx is done: that says nothing about the cache, and the client is
+// gone anyway.
+func (s *Service) readCache(ctx context.Context, n int) ([]string, error) {
+	readCtx, cancel := context.WithTimeout(ctx, s.cfg.StoreTimeout)
+	defer cancel()
+
+	cached, err := s.store.Range(readCtx, n)
+	if err == nil {
+		s.cacheFailing.Store(false)
+
+		return cached, nil
+	}
+
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("service: reading the cache: %w", ctx.Err())
+	}
+
+	s.cacheFailing.Store(true)
+	s.logger.WarnContext(ctx, "cache read failed, computing from scratch", slog.Int("n", n), slog.Any("error", err))
+
+	return nil, nil
 }
