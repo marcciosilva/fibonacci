@@ -22,8 +22,10 @@ import (
 
 // Sequencer returns the first n Fibonacci numbers as base-10 strings.
 //
-// It is implemented by *service.Service; validation errors are expected to wrap
-// service.ErrNegative or service.ErrTooLarge.
+// It is implemented by *service.Service. Validation errors are expected to wrap
+// service.ErrNegative or service.ErrTooLarge (answered with a 400), and errors
+// wrapping context.Canceled or context.DeadlineExceeded mean the client is gone
+// (answered with a 503). Any other error is a 500.
 type Sequencer interface {
 	Sequence(ctx context.Context, n int) ([]string, error)
 }

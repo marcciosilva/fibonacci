@@ -150,7 +150,8 @@ Conventions follow [Talos](https://github.com/siderolabs/talos):
 The sequence grows exponentially: F(n) has about 0.21·n decimal digits, so the response for `n` grows with n².
 At n = 10,000 the response is about 10 MB, and n = 100,000 would be about 1 GB.
 Without a limit, one request could exhaust the server's memory or saturate its network link, so `-max-n` bounds CPU,
-memory and response size per request. 10,000 is far beyond any realistic use, and it is configurable.
+memory and response size per request. 10,000 is far beyond any realistic use, and it is configurable up to 100,000.
+Raising it also raises the memory a pod needs: the Deployment's 256 MiB limit is sized for the default.
 
 Requests above the limit get a 400, not a 413 or 422:
 
@@ -199,18 +200,20 @@ type Store interface {
 - **Concurrent writers are safe without locks.** `Append` only succeeds if the cache holds exactly `from` terms.
   Fibonacci numbers are deterministic, so when two replicas race to append the same terms, the loser's write is a no-op
   and the result is identical either way. In Redis this check-and-push is a Lua script, which is atomic.
-- **Identical concurrent requests are computed once.** `singleflight` makes them share one computation.
-  That computation is detached from the request context with `context.WithoutCancel`, so one impatient client
-  can't cancel the work for everyone else waiting on it.
+- **Identical concurrent requests are computed once.** `singleflight` makes them share one computation and one
+  cache write, which are not cancelable: one impatient client can't throw away the work that the others are waiting
+  for. A request that had to queue for a slot (below) reads the cache again first, since an identical request may
+  have filled it meanwhile.
 - **Computations are bounded.** `singleflight` only merges requests for the same `n`. When the cache can't help
   (a cold start, or Redis down), requests for different `n` each compute from scratch, and 10,000 terms cost
   tens of milliseconds of CPU and tens of megabytes of short-lived allocations. At most `-max-computations` requests
-  compute at once; the rest wait for a slot, and give up if the client goes away first. This bounds the CPU and
-  the garbage that computing creates. It does not bound how many large responses are being written at once,
+  compute at once; the rest wait for a slot, and give up (503) if the client goes away first. This bounds the CPU
+  and the garbage that computing creates. It does not bound how many large responses are being written at once,
   which is what rate limiting (below) is for. The Deployment also sets `GOMEMLIMIT` a little under the memory limit,
   so the garbage collector works harder before the container is OOM-killed.
 - **The cache is an optimization, never a dependency.** If the cache errors, times out (`-store-timeout`),
-  or returns invalid data, the service logs it and computes from scratch.
+  or returns invalid data, the service logs it and computes from scratch. While reads fail, requests don't write
+  to the cache either, so a Redis that is down doesn't make each request wait out `-store-timeout` twice.
   The client still gets a correct 200, so a Redis outage degrades latency, not availability.
   For the same reason, the service starts even if Redis is unreachable.
 - **Data from Redis is validated** before it is used. Every term must be a canonical decimal number,

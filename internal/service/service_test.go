@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,7 +223,10 @@ func TestSequenceConcurrent(t *testing.T) {
 func TestSequenceBoundsComputations(t *testing.T) {
 	t.Parallel()
 
-	const limit = 2
+	const (
+		limit    = 2
+		requests = 8
+	)
 
 	svc, err := service.New(failingStore{}, nil, service.Config{MaxN: testMaxN, MaxComputations: limit})
 	require.NoError(t, err)
@@ -230,8 +234,8 @@ func TestSequenceBoundsComputations(t *testing.T) {
 	var (
 		mu            sync.Mutex
 		running, peak int
-		over          = make(chan struct{})
-		overOnce      sync.Once
+		full          = make(chan struct{})
+		fullOnce      sync.Once
 	)
 
 	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
@@ -239,17 +243,15 @@ func TestSequenceBoundsComputations(t *testing.T) {
 		running++
 		peak = max(peak, running)
 
-		if running > limit {
-			overOnce.Do(func() { close(over) })
+		if running >= limit {
+			fullOnce.Do(func() { close(full) })
 		}
 		mu.Unlock()
 
-		// Hold the slot for a while, so that without the bound every request
-		// would pile into compute at once and push running over the limit.
-		select {
-		case <-over:
-		case <-time.After(50 * time.Millisecond):
-		}
+		// Hold every slot until all of them are taken at once, so that requests
+		// over the bound are all queued (or, without the bound, all running) by
+		// the time the first slot frees up.
+		<-full
 
 		mu.Lock()
 		running--
@@ -260,7 +262,7 @@ func TestSequenceBoundsComputations(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	for n := range 8 {
+	for n := range requests {
 		wg.Go(func() {
 			got, err := svc.Sequence(t.Context(), 100+n) // a distinct n each, so singleflight can't merge them
 			if assert.NoError(t, err) {
@@ -274,6 +276,81 @@ func TestSequenceBoundsComputations(t *testing.T) {
 	assert.Equal(t, limit, peak)
 }
 
+// TestSequenceQueuedIdenticalRequests checks that requests for the same n that
+// queue for a slot don't each compute it again: the first one to get a slot
+// caches the terms, and the others find them in the cache.
+func TestSequenceQueuedIdenticalRequests(t *testing.T) {
+	t.Parallel()
+
+	const queued = 8
+
+	svc, err := service.New(memory.New(), nil, service.Config{MaxN: testMaxN, MaxComputations: 1})
+	require.NoError(t, err)
+
+	started, release := make(chan struct{}), make(chan struct{})
+
+	var calls atomic.Int32
+
+	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
+		if n == 10 {
+			close(started)
+			<-release
+		} else {
+			calls.Add(1)
+		}
+
+		return fibonacci.Extend(prefix, n)
+	})
+
+	waiting := make(chan struct{}, queued)
+
+	svc.SetOnWait(func() { waiting <- struct{}{} })
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		_, err := svc.Sequence(t.Context(), 10)
+		assert.NoError(t, err)
+	})
+
+	<-started // the only slot is taken
+
+	for range queued {
+		wg.Go(func() {
+			got, err := svc.Sequence(t.Context(), 20)
+			if assert.NoError(t, err) {
+				assert.Len(t, got, 20)
+			}
+		})
+	}
+
+	for range queued {
+		<-waiting
+	}
+
+	close(release)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// TestSequenceCacheDownSkipsWrite checks a request whose cache read failed
+// doesn't also wait on a cache write, which would hold its computation slot for
+// another StoreTimeout.
+func TestSequenceCacheDownSkipsWrite(t *testing.T) {
+	t.Parallel()
+
+	svc, err := service.New(unreadableStore{}, nil, service.Config{MaxN: testMaxN, StoreTimeout: time.Minute})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	got, err := svc.Sequence(ctx, 20)
+	require.NoError(t, err)
+	assert.Equal(t, sequence(t, 20), got)
+}
+
 // TestSequenceCanceledWhileWaiting checks a request waiting for a computation
 // slot gives up when its context is done, instead of computing for nobody.
 func TestSequenceCanceledWhileWaiting(t *testing.T) {
@@ -284,10 +361,14 @@ func TestSequenceCanceledWhileWaiting(t *testing.T) {
 
 	started, release := make(chan struct{}), make(chan struct{})
 
+	var calls atomic.Int32
+
 	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
 		if n == 10 {
 			close(started)
 			<-release
+		} else {
+			calls.Add(1)
 		}
 
 		return fibonacci.Extend(prefix, n)
@@ -312,6 +393,74 @@ func TestSequenceCanceledWhileWaiting(t *testing.T) {
 
 	close(release)
 	<-done
+
+	assert.Zero(t, calls.Load(), "the abandoned request must not be computed")
+}
+
+// TestSequenceClientGone checks a request whose client has left doesn't compute,
+// whether it left before the request started or during its cache read, and that
+// a read canceled by the client isn't taken for a cache outage.
+func TestSequenceClientGone(t *testing.T) {
+	t.Parallel()
+
+	t.Run("before", func(t *testing.T) {
+		t.Parallel()
+
+		svc := newService(t, memory.New())
+		svc.SetCompute(func([]string, int) ([]string, error) {
+			t.Error("computed for a client that is gone")
+
+			return nil, nil
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_, err := svc.Sequence(ctx, 10)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("during the cache read", func(t *testing.T) {
+		t.Parallel()
+
+		svc, err := service.New(hangingStore{}, nil, service.Config{MaxN: testMaxN, StoreTimeout: time.Minute})
+		require.NoError(t, err)
+
+		svc.SetCompute(func([]string, int) ([]string, error) {
+			t.Error("computed for a client that is gone")
+
+			return nil, nil
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+
+		_, err = svc.Sequence(ctx, 10)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+// TestSequenceCacheOutage checks requests stop writing to the cache while its
+// reads fail, and start again once a read succeeds.
+func TestSequenceCacheOutage(t *testing.T) {
+	t.Parallel()
+
+	st := &flakyStore{Store: memory.New()}
+	svc := newService(t, st)
+
+	st.down.Store(true)
+
+	got, err := svc.Sequence(t.Context(), 10)
+	require.NoError(t, err)
+	assert.Equal(t, sequence(t, 10), got)
+	assert.Zero(t, st.appends.Load(), "wrote to a cache that is down")
+
+	st.down.Store(false)
+
+	got, err = svc.Sequence(t.Context(), 10)
+	require.NoError(t, err)
+	assert.Equal(t, sequence(t, 10), got)
+	assert.Equal(t, int32(1), st.appends.Load())
 }
 
 func newService(t *testing.T, st store.Store) *service.Service {
@@ -373,6 +522,41 @@ type failingStore struct{}
 
 func (failingStore) Range(context.Context, int) ([]string, error) { return nil, errUnavailable }
 func (failingStore) Append(context.Context, int, []string) error  { return errUnavailable }
+
+// unreadableStore fails every read and blocks every write until its context
+// expires.
+type unreadableStore struct{}
+
+func (unreadableStore) Range(context.Context, int) ([]string, error) { return nil, errUnavailable }
+
+func (unreadableStore) Append(ctx context.Context, _ int, _ []string) error {
+	<-ctx.Done()
+
+	return ctx.Err()
+}
+
+// flakyStore wraps a store, fails its reads while down is set, and counts the
+// Append calls that reach it.
+type flakyStore struct {
+	store.Store
+
+	down    atomic.Bool
+	appends atomic.Int32
+}
+
+func (s *flakyStore) Range(ctx context.Context, n int) ([]string, error) {
+	if s.down.Load() {
+		return nil, errUnavailable
+	}
+
+	return s.Store.Range(ctx, n)
+}
+
+func (s *flakyStore) Append(ctx context.Context, from int, terms []string) error {
+	s.appends.Add(1)
+
+	return s.Store.Append(ctx, from, terms)
+}
 
 // hangingStore blocks every call until its context expires, like an unreachable
 // remote cache with no timeout of its own.

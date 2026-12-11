@@ -28,12 +28,17 @@ GO_FLAGS := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
 #
 # `go run pkg@version` ignores go.mod, so with an older Go installed it would
 # build the linter with the oldest toolchain the linter accepts, which then
-# refuses to load this module. GOTOOLCHAIN pins it to the project's toolchain,
-# the go version in go.mod.
+# refuses to load this module. If the installed Go (GOTOOLCHAIN=local, since in
+# this directory `go` would report the toolchain it switches to) is older than
+# the project's toolchain, GOTOOLCHAIN pins the project's toolchain:
+# go.mod's toolchain line if it has one, else its go line (a "go 1.N" line
+# means release 1.N.0).
 # It is read from go.mod rather than from `go env`, which can fail or print a
 # devel version string, and it is evaluated only when a lint target runs.
-GO_TOOLCHAIN = go$(shell awk '$$1 == "go" { print $$2 }' go.mod)
-GOLANGCI_LINT = GOTOOLCHAIN=$(GO_TOOLCHAIN) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+GO_TOOLCHAIN = $(shell awk '$$1 == "toolchain" { t = $$2 } $$1 == "go" { g = "go" $$2 (split($$2, v, ".") == 2 ? ".0" : "") } END { print (t ? t : g) }' go.mod)
+GO_LOCAL = $(shell GOTOOLCHAIN=local go env GOVERSION)
+GO_OLDEST = $(shell printf '%s\n' $(GO_TOOLCHAIN) $(GO_LOCAL) | sort -V | head -n 1)
+GOLANGCI_LINT = $(if $(filter $(GO_TOOLCHAIN),$(GO_OLDEST)),,GOTOOLCHAIN=$(GO_TOOLCHAIN)+auto) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 .DEFAULT_GOAL := help
 
