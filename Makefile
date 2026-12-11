@@ -28,9 +28,12 @@ GO_FLAGS := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
 #
 # `go run pkg@version` ignores go.mod, so with an older Go installed it would
 # build the linter with the oldest toolchain the linter accepts, which then
-# refuses to load this module. GOTOOLCHAIN pins it to the project's toolchain.
-GO_TOOLCHAIN := $(shell go env GOVERSION)
-GOLANGCI_LINT := GOTOOLCHAIN=$(GO_TOOLCHAIN) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+# refuses to load this module. GOTOOLCHAIN pins it to the project's toolchain,
+# the go version in go.mod.
+# It is read from go.mod rather than from `go env`, which can fail or print a
+# devel version string, and it is evaluated only when a lint target runs.
+GO_TOOLCHAIN = go$(shell awk '$$1 == "go" { print $$2 }' go.mod)
+GOLANGCI_LINT = GOTOOLCHAIN=$(GO_TOOLCHAIN) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 .DEFAULT_GOAL := help
 
