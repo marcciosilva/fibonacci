@@ -25,7 +25,12 @@ GO_FLAGS := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
 # The linter version is pinned here and run with `go run`, so everyone (and CI)
 # uses the same version, built with the project's Go toolchain, without
 # installing anything globally or adding it to go.mod.
-GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+#
+# `go run pkg@version` ignores go.mod, so with an older Go installed it would
+# build the linter with the oldest toolchain the linter accepts, which then
+# refuses to load this module. GOTOOLCHAIN pins it to the project's toolchain.
+GO_TOOLCHAIN := $(shell go env GOVERSION)
+GOLANGCI_LINT := GOTOOLCHAIN=$(GO_TOOLCHAIN) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 .DEFAULT_GOAL := help
 
