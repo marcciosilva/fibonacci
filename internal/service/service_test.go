@@ -450,11 +450,21 @@ func TestSequenceCacheOutage(t *testing.T) {
 
 	st.down.Store(true)
 
+	// While this request computes, a request for n=0 comes in. Stores answer it
+	// without a round trip, so it must not count as a working cache.
+	svc.SetCompute(func(prefix []string, n int) ([]string, error) {
+		_, err := svc.Sequence(t.Context(), 0)
+		require.NoError(t, err)
+
+		return fibonacci.Extend(prefix, n)
+	})
+
 	got, err := svc.Sequence(t.Context(), 10)
 	require.NoError(t, err)
 	assert.Equal(t, sequence(t, 10), got)
 	assert.Zero(t, st.appends.Load(), "wrote to a cache that is down")
 
+	svc.SetCompute(fibonacci.Extend)
 	st.down.Store(false)
 
 	got, err = svc.Sequence(t.Context(), 10)
@@ -535,8 +545,8 @@ func (unreadableStore) Append(ctx context.Context, _ int, _ []string) error {
 	return ctx.Err()
 }
 
-// flakyStore wraps a store, fails its reads while down is set, and counts the
-// Append calls that reach it.
+// flakyStore wraps a store, fails its reads (but for n=0) while down is set, and
+// counts the Append calls that reach it.
 type flakyStore struct {
 	store.Store
 
@@ -545,6 +555,10 @@ type flakyStore struct {
 }
 
 func (s *flakyStore) Range(ctx context.Context, n int) ([]string, error) {
+	if n == 0 {
+		return nil, nil // like the Redis store, without a round trip
+	}
+
 	if s.down.Load() {
 		return nil, errUnavailable
 	}

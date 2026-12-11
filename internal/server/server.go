@@ -98,9 +98,10 @@ func (s *Server) handleFibonacci(w http.ResponseWriter, r *http.Request) {
 
 		return
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		// The client went away while waiting for a computation slot. It won't read
-		// this response, but the access log will show why the request ended.
-		s.logger.DebugContext(r.Context(), "request ended while waiting to compute", slog.Int("n", n), slog.Any("error", err))
+		// The client went away before the computation started (while the cache was
+		// read or while waiting for a computation slot). It won't read this
+		// response, but the access log will show why the request ended.
+		s.logger.DebugContext(r.Context(), "request ended before computing", slog.Int("n", n), slog.Any("error", err))
 		writeProblem(w, r, http.StatusServiceUnavailable, "")
 
 		return
