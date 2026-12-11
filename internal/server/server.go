@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync/atomic"
 
 	"github.com/go-chi/chi/v5"
@@ -56,9 +55,16 @@ func New(seq Sequencer, logger *slog.Logger) *Server {
 	s.router.NotFound(s.handleNotFound)
 	s.router.MethodNotAllowed(s.handleMethodNotAllowed)
 
-	s.router.Get("/healthz", s.handleHealthz)
-	s.router.Get("/readyz", s.handleReadyz)
-	s.router.Get("/v1/fibonacci", s.handleFibonacci)
+	// Every route answers HEAD as well as GET, as RFC 9110 expects of a server
+	// that supports GET. net/http discards the body of a HEAD response.
+	for path, handler := range map[string]http.HandlerFunc{
+		"/healthz":      s.handleHealthz,
+		"/readyz":       s.handleReadyz,
+		"/v1/fibonacci": s.handleFibonacci,
+	} {
+		s.router.Get(path, handler)
+		s.router.Head(path, handler)
+	}
 
 	return s
 }
@@ -102,6 +108,10 @@ func (s *Server) handleFibonacci(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.WriteHeader(http.StatusOK)
 
+	if r.Method == http.MethodHead {
+		return
+	}
+
 	if err := fibonacci.WriteJSON(w, terms); err != nil {
 		// The status line is already sent, so there is nothing left to tell the
 		// client. This is almost always the client disconnecting mid-response.
@@ -122,21 +132,18 @@ func parseN(r *http.Request) (int, error) {
 	}
 
 	n, err := strconv.Atoi(values[0])
-	if err != nil {
-		if errors.Is(err, strconv.ErrRange) {
-			// Out of int range either way; report it like any other too-large or
-			// negative value rather than as a syntax error.
-			if strings.HasPrefix(values[0], "-") {
-				return 0, service.ErrNegative
-			}
 
-			return 0, service.ErrTooLarge
-		}
-
+	switch {
+	case err == nil:
+		return n, nil
+	case errors.Is(err, strconv.ErrRange):
+		// The number is valid but doesn't fit in an int. Atoi returns it clamped
+		// to math.MinInt or math.MaxInt, so the service rejects it like any other
+		// negative or too-large n, with the same message (including the limit).
+		return n, nil
+	default:
 		return 0, errors.New("n must be a non-negative integer")
 	}
-
-	return n, nil
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

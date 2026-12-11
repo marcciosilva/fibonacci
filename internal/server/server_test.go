@@ -83,7 +83,7 @@ func TestFibonacciBadRequest(t *testing.T) {
 	}{
 		{name: "negative", query: "n=-1", detail: "non-negative"},
 		{name: "too large", query: "n=101", detail: "maximum is 100"},
-		{name: "int overflow", query: "n=99999999999999999999999", detail: "too large"},
+		{name: "int overflow", query: "n=99999999999999999999999", detail: "maximum is 100"},
 		{name: "negative int overflow", query: "n=-99999999999999999999999", detail: "non-negative"},
 		{name: "missing", query: "", detail: "missing"},
 		{name: "empty", query: "n=", detail: "integer"},
@@ -121,8 +121,28 @@ func TestMethodNotAllowed(t *testing.T) {
 		rec := do(t, newServer(t), method, "/v1/fibonacci?n=5")
 
 		requireProblem(t, rec, http.StatusMethodNotAllowed)
-		assert.Equal(t, []string{http.MethodGet}, rec.Header().Values("Allow"))
+		assert.Equal(t, []string{http.MethodGet, http.MethodHead}, rec.Header().Values("Allow"))
 	}
+}
+
+func TestHead(t *testing.T) {
+	t.Parallel()
+
+	srv := newServer(t)
+
+	for path, status := range map[string]int{
+		"/v1/fibonacci?n=5":  http.StatusOK,
+		"/v1/fibonacci?n=-1": http.StatusBadRequest,
+		"/healthz":           http.StatusOK,
+	} {
+		rec := do(t, srv, http.MethodHead, path)
+
+		assert.Equal(t, status, rec.Code, path)
+		assert.Equal(t, do(t, srv, http.MethodGet, path).Header().Get("Content-Type"), rec.Header().Get("Content-Type"), path)
+	}
+
+	// net/http drops a HEAD body on the wire; the handler shouldn't produce one.
+	assert.Empty(t, do(t, srv, http.MethodHead, "/v1/fibonacci?n=5").Body.String())
 }
 
 func TestHealth(t *testing.T) {
