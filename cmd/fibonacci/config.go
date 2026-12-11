@@ -24,6 +24,11 @@ const (
 	storeRedis  = "redis"
 )
 
+// maxMaxN is the largest -max-n allowed. Responses grow with n²: at this limit a
+// single response is about 1 GB, which is already far more than any client
+// should ask for. It also keeps any n that overflows an int out of range.
+const maxMaxN = 100_000
+
 // envPrefix prefixes the environment variable equivalent of every flag, e.g.
 // -max-n can also be set with FIB_MAX_N. Flags take precedence over the
 // environment, which takes precedence over defaults.
@@ -102,8 +107,8 @@ func parseConfig(args []string, getenv func(string) string, output io.Writer) (c
 func (cfg config) validate() error {
 	var errs []error
 
-	if cfg.maxN < 0 {
-		errs = append(errs, errors.New("-max-n must not be negative"))
+	if cfg.maxN < 0 || cfg.maxN > maxMaxN {
+		errs = append(errs, fmt.Errorf("-max-n must be between 0 and %d", maxMaxN))
 	}
 
 	if cfg.maxComputations < 1 {
