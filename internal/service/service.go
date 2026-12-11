@@ -72,8 +72,11 @@ type Service struct {
 	computations *semaphore.Weighted
 
 	// cacheFailing is set when the last cache read failed and cleared when one
-	// succeeds. While it is set, requests don't write to the cache: with the cache
-	// down, each write would hold a computation slot until StoreTimeout.
+	// succeeds. While it is set, requests don't write to the cache, or read it
+	// again after queuing: with the cache down, each call would hold a
+	// computation slot until StoreTimeout. It is shared by all requests, so it is
+	// a best-effort hint: a request may skip a write because another request's
+	// read just timed out, which only costs a later recomputation.
 	cacheFailing atomic.Bool
 
 	// onWait, if set, is called when a request starts waiting for a computation
@@ -141,6 +144,13 @@ func (s *Service) Sequence(ctx context.Context, n int) ([]string, error) {
 		return nil, ErrNegative
 	case n > s.cfg.MaxN:
 		return nil, fmt.Errorf("%w: the maximum is %d", ErrTooLarge, s.cfg.MaxN)
+	}
+
+	if n == 0 {
+		// Nothing to read or compute. Skipping the cache also keeps this request
+		// from clearing cacheFailing: stores answer it without a round trip, so it
+		// would say nothing about whether the cache works.
+		return nil, nil
 	}
 
 	cached, err := s.readCache(ctx, n)

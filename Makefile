@@ -36,7 +36,7 @@ GO_FLAGS := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
 # It is read from go.mod rather than from `go env`, which can fail or print a
 # devel version string, and it is evaluated only when a lint target runs.
 GO_TOOLCHAIN = $(shell awk '$$1 == "toolchain" { t = $$2 } $$1 == "go" { g = "go" $$2 (split($$2, v, ".") == 2 ? ".0" : "") } END { print (t ? t : g) }' go.mod)
-GO_LOCAL = $(shell GOTOOLCHAIN=local go env GOVERSION)
+GO_LOCAL = $(firstword $(filter go1.%,$(shell GOTOOLCHAIN=local go env GOVERSION)))
 GO_OLDEST = $(shell printf '%s\n' $(GO_TOOLCHAIN) $(GO_LOCAL) | sort -V | head -n 1)
 GOLANGCI_LINT = $(if $(filter $(GO_TOOLCHAIN),$(GO_OLDEST)),,GOTOOLCHAIN=$(GO_TOOLCHAIN)+auto) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
