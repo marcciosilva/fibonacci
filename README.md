@@ -161,7 +161,8 @@ The `detail` message states the limit.
 ### Computing exactly
 
 Terms are computed with `math/big`. While prototyping, I found that converting a big number to decimal costs far
-more than adding it to the previous one: formatting 10,000 `big.Int`s took about as long as computing them.
+more than adding it to the previous one: the additions for 10,000 terms take a few milliseconds,
+and converting the results to decimal takes over 20 times as long.
 So terms are converted once, when computed, and cached as **decimal strings**.
 Serving a cached response then involves no arithmetic and no conversion. Strings also serialize trivially to Redis,
 and they are exactly what goes on the wire.
@@ -170,7 +171,7 @@ From `make bench` (Apple M-series laptop):
 
 | Operation, 10,000 terms                                  | Time    | Allocated                    |
 | -------------------------------------------------------- | ------- | ---------------------------- |
-| Compute from scratch (`fibonacci.Extend`)                | ~66 ms  | ~41 MB, mostly short-lived   |
+| Compute from scratch, incl. decimal (`fibonacci.Extend`) | ~66 ms  | ~41 MB, mostly short-lived   |
 | Write the cached terms as JSON (`fibonacci.WriteJSON`)   | ~0.4 ms | one 32 KB buffer             |
 
 Responses are streamed through a 32 KB buffer rather than built in memory, so a 10 MB response costs 32 KB.
